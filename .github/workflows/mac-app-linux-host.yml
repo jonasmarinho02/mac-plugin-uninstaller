@@ -1,0 +1,124 @@
+name: macOS app (built on Linux)
+
+# Assembles the Apple Silicon application without a Mac, then starts it on a Mac once one is free.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  VERSION: 2.2.0
+  PLATFORM: osx-arm64
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+    - name: Set up JDK 27
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: 27
+        cache: 'maven'
+    - name: Test
+      run: mvn -B install
+    - name: Build the Apple Silicon Jar
+      run: |
+        scanner=$(cat owlplug-host/src/main/resources/owlplug-scanner.version)
+        curl --fail --location "https://github.com/OwlPlug/owlplug-scanner/releases/download/$scanner/owlplug-scanner-$scanner-$PLATFORM" --output "owlplug-host/src/main/resources/owlplug-scanner-$scanner-$PLATFORM"
+        mvn -B clean install -DskipTests -Djavafx.platform=mac-aarch64
+        (cd owlplug-client && mvn -B install spring-boot:repackage -DskipTests -Djavafx.platform=mac-aarch64)
+        unzip -l "owlplug-client/target/owlplug-client-$VERSION.jar" | grep javafx | tee jars.txt
+        grep -q "javafx-graphics-.*-mac-aarch64.jar" jars.txt
+    - name: Assemble the application
+      run: |
+        mkdir work && cd work
+        curl --fail --location "https://api.adoptium.net/v3/binary/latest/27/ga/mac/aarch64/jdk/hotspot/normal/eclipse" --output jdk.tar.gz
+        mkdir jdk && tar xzf jdk.tar.gz -C jdk --strip-components=1
+        "$JAVA_HOME/bin/jimage" extract --dir launcher --include 'glob:/jdk.jpackage/**' jdk/Contents/Home/lib/modules
+        app=OwlPlug.app/Contents
+        mkdir -p $app/MacOS $app/app $app/Resources $app/runtime
+        cp "$(find launcher -name jpackageapplauncher)" $app/MacOS/OwlPlug
+        chmod 755 $app/MacOS/OwlPlug
+        cp -R jdk/Contents $app/runtime/
+        rm -rf $app/runtime/Contents/_CodeSignature $app/runtime/Contents/Home/{lib/src.zip,jmods,include,man}
+        cp "../owlplug-client/target/owlplug-client-$VERSION.jar" $app/app/owlplug.jar
+        cp ../LICENSE $app/app/LICENSE
+        cp ../build/resources/owlplug.icns $app/Resources/OwlPlug.icns
+        printf 'APPL????' > $app/PkgInfo
+        cat > $app/app/OwlPlug.cfg <<CFG
+        [Application]
+        app.mainjar=\$APPDIR/owlplug.jar
+        app.classpath=\$APPDIR/owlplug.jar
+        app.mainclass=org.springframework.boot.loader.launch.JarLauncher
+
+        [JavaOptions]
+        java-options=-Djpackage.app-version=$VERSION
+        CFG
+        cat > $app/Info.plist <<PLIST
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <key>LSMinimumSystemVersion</key><string>11.0</string>
+        <key>CFBundleDevelopmentRegion</key><string>English</string>
+        <key>CFBundleExecutable</key><string>OwlPlug</string>
+        <key>CFBundleIconFile</key><string>OwlPlug.icns</string>
+        <key>CFBundleIdentifier</key><string>owlplug</string>
+        <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+        <key>CFBundleName</key><string>OwlPlug</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+        <key>CFBundleShortVersionString</key><string>$VERSION</string>
+        <key>CFBundleVersion</key><string>$VERSION</string>
+        <key>NSHighResolutionCapable</key><true/>
+        </dict></plist>
+        PLIST
+        file $app/MacOS/OwlPlug $app/runtime/Contents/Home/lib/server/libjvm.dylib $app/runtime/Contents/MacOS/*
+        file $app/MacOS/OwlPlug | grep -q arm64
+    - name: Sign (ad hoc, required on Apple Silicon)
+      run: |
+        cd work
+        v=0.29.0
+        base="https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$v/apple-codesign-$v-x86_64-unknown-linux-musl.tar.gz"
+        curl --fail --location "$base" --output rcodesign.tar.gz
+        mkdir rcodesign && tar xzf rcodesign.tar.gz -C rcodesign --strip-components=1
+        ./rcodesign/rcodesign sign OwlPlug.app
+        ./rcodesign/rcodesign print-signature-info OwlPlug.app/Contents/MacOS/OwlPlug
+        ./rcodesign/rcodesign print-signature-info OwlPlug.app/Contents/runtime/Contents/Home/lib/server/libjvm.dylib | grep -A3 "flags:"
+        zip -qry "OwlPlug-$VERSION-$PLATFORM.zip" OwlPlug.app
+        ls -la *.zip; sha256sum *.zip
+    - uses: actions/upload-artifact@v7
+      with:
+        name: owlplug-mac
+        path: work/OwlPlug-*.zip
+  check-on-mac:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: owlplug-mac
+    - name: Start the application
+      run: |
+        ditto -x -k OwlPlug-*.zip /tmp/app
+        codesign --verify --deep --strict --verbose=2 /tmp/app/OwlPlug.app
+        # No network access: a CI run must not be counted as a user
+        export JAVA_TOOL_OPTIONS="-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=9 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=9"
+        /tmp/app/OwlPlug.app/Contents/MacOS/OwlPlug > app.log 2>&1 &
+        pid=$!
+        sleep 45
+        screencapture -x screen.png || true
+        kill -0 $pid && grep "Started OwlPlug" app.log || { cat app.log; exit 1; }
+        kill $pid
+    - uses: actions/upload-artifact@v7
+      if: always()
+      with:
+        name: check-on-mac
+        path: |
+          app.log
+          screen.png
