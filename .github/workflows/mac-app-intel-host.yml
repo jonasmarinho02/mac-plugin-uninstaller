@@ -1,0 +1,97 @@
+name: macOS app (built on Intel)
+
+# Same application as mac-app.yml for when no Apple Silicon machine is free. Tests run on the Intel machine,
+# then the Apple Silicon application is assembled with an arm64 runtime, which can't be started there.
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      VERSION: 2.2.0
+      PLATFORM: osx-arm64
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@v7
+    - name: Set up arm64 JDK 27 (runtime of the application)
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: 27
+        architecture: aarch64
+    - run: echo "ARM_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+    - name: Set up JDK 27
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'corretto'
+        java-version: 27
+        cache: 'maven'
+    - name: Test and build
+      run: mvn -B install
+    - name: Start the application on this machine
+      run: |
+        (cd owlplug-client && mvn -B install spring-boot:repackage -DskipTests)
+        # No network access: a CI run must not be counted as a user
+        java -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=9 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=9 \
+          -jar "owlplug-client/target/owlplug-client-$VERSION.jar" > app.log 2>&1 &
+        pid=$!
+        sleep 50
+        screencapture -x screen.png || true
+        kill -0 $pid && grep "Started OwlPlug" app.log || { cat app.log; exit 1; }
+        kill $pid
+    - name: Build the Apple Silicon Jar
+      run: |
+        scanner=$(cat owlplug-host/src/main/resources/owlplug-scanner.version)
+        curl --fail --location "https://github.com/OwlPlug/owlplug-scanner/releases/download/$scanner/owlplug-scanner-$scanner-$PLATFORM" --output "owlplug-host/src/main/resources/owlplug-scanner-$scanner-$PLATFORM"
+        mvn -B clean install -DskipTests -Djavafx.platform=mac-aarch64
+        (cd owlplug-client && mvn -B install spring-boot:repackage -DskipTests -Djavafx.platform=mac-aarch64)
+        unzip -l "owlplug-client/target/owlplug-client-$VERSION.jar" | grep javafx | tee jars.txt
+        grep -q "javafx-graphics-.*-mac-aarch64.jar" jars.txt
+    - name: Assemble the Apple Silicon application
+      run: |
+        cd build
+        cp ../LICENSE input/LICENSE
+        cp "../owlplug-client/target/owlplug-client-$VERSION.jar" input/owlplug.jar
+        cp -R "$ARM_HOME" runtime
+        rm -rf runtime/lib/src.zip runtime/jmods runtime/include runtime/man
+        # The launcher comes from the JDK running jpackage: replace it with the arm64 one
+        "$JAVA_HOME/bin/jimage" extract --dir launcher --include 'glob:/jdk.jpackage/**' "$ARM_HOME/lib/modules"
+        stub=$(find launcher -name jpackageapplauncher)
+        file "$stub" | grep arm64
+        jpackage --type app-image --input input --name OwlPlug --main-class org.springframework.boot.loader.launch.JarLauncher \
+          --main-jar owlplug.jar --dest image --app-version "$VERSION" --icon resources/owlplug.icns --vendor OwlPlug \
+          --mac-package-identifier owlplug --mac-package-name OwlPlug --runtime-image runtime
+        app=image/OwlPlug.app
+        cp "$stub" "$app/Contents/MacOS/OwlPlug"
+        chmod 755 "$app/Contents/MacOS/OwlPlug"
+        find "$app/Contents/runtime" -type f \( -name "*.dylib" -o -perm -u+x \) -print0 | xargs -0 codesign --force -s -
+        codesign --force -s - "$app/Contents/runtime"
+        codesign --force -s - "$app"
+        codesign --verify --deep --strict --verbose=2 "$app"
+        file "$app/Contents/MacOS/OwlPlug" "$app/Contents/runtime/Contents/Home/lib/server/libjvm.dylib"
+        for f in "$app/Contents/MacOS/OwlPlug" "$app/Contents/runtime/Contents/Home/lib/server/libjvm.dylib"; do
+          [ "$(lipo -archs "$f")" = arm64 ]
+        done
+        mkdir -p dmg && cp -R "$app" dmg/ && cp ../LICENSE dmg/LICENSE.txt && ln -s /Applications dmg/Applications
+        hdiutil create -volname OwlPlug -srcfolder dmg -format UDZO -ov "output/OwlPlug-$VERSION-$PLATFORM.dmg"
+    - name: Upload build
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: owlplug-mac
+        path: |
+          build/output/*.dmg
+          app.log
+          screen.png
+    - name: Publish release
+      run: |
+        gh release create "mac-$VERSION-intel-${{ github.run_number }}" "build/output/OwlPlug-$VERSION-$PLATFORM.dmg" \
+          --target "$GITHUB_SHA" --title "OwlPlug $VERSION with uninstall manager (macOS Apple Silicon)" \
+          --notes "Unofficial build of a modified OwlPlug, not signed by Apple. GPL-3.0, source code: this repository at the tagged commit."
