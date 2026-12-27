@@ -48,6 +48,9 @@ jobs:
         cp -R jdk/Contents $app/runtime/
         rm -rf $app/runtime/Contents/_CodeSignature $app/runtime/Contents/Home/{lib/src.zip,jmods,include,man}
         cp "../owlplug-client/target/owlplug-client-$VERSION.jar" $app/app/owlplug.jar
+        # The project bundles the graphics libraries of every system: only keep those of Apple Silicon
+        zip -q -d $app/app/owlplug.jar "BOOT-INF/lib/javafx-graphics-*-win.jar" "BOOT-INF/lib/javafx-graphics-*-linux.jar" "BOOT-INF/lib/javafx-graphics-*-mac.jar"
+        unzip -l $app/app/owlplug.jar | grep javafx-graphics
         cp ../LICENSE $app/app/LICENSE
         cp ../build/resources/owlplug.icns $app/Resources/OwlPlug.icns
         printf 'APPL????' > $app/PkgInfo
@@ -95,6 +98,11 @@ jobs:
       with:
         name: owlplug-mac
         path: work/OwlPlug-*.zip
+    - name: Publish, as a pre-release until it is started on a Mac
+      run: |
+        gh release create "mac-$VERSION-${{ github.run_number }}" work/OwlPlug-*.zip --prerelease \
+          --target "$GITHUB_SHA" --title "OwlPlug $VERSION with uninstall manager (macOS Apple Silicon)" \
+          --notes "Unofficial build of a modified OwlPlug, not signed by Apple. GPL-3.0, source code: this repository at the tagged commit."
   check-on-mac:
     needs: build
     runs-on: macos-15
@@ -115,6 +123,7 @@ jobs:
         screencapture -x screen.png || true
         kill -0 $pid && grep "Started OwlPlug" app.log || { cat app.log; exit 1; }
         kill $pid
+        gh release edit "mac-$VERSION-${{ github.run_number }}" --prerelease=false --latest
     - uses: actions/upload-artifact@v7
       if: always()
       with:
@@ -122,3 +131,25 @@ jobs:
         path: |
           app.log
           screen.png
+
+  no-machine:
+    needs: check-on-mac
+    if: always() && needs['check-on-mac'].result == 'failure' && github.run_attempt < 8
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN: ${{ github.run_id }}
+      ATTEMPT: ${{ github.run_attempt }}
+      BRANCH: ${{ github.ref_name }}
+    steps:
+      - run: |
+          job=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --jq '.jobs[] | select(.name == "check-on-mac") | .id')
+          if gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message' | grep -q "not acquired by Runner"; then
+            gh workflow run retry.yml -R "$REPO" --ref "$BRANCH" -f run="$RUN"
+          else
+            echo "Not a missing machine: nothing to repeat."
+          fi
